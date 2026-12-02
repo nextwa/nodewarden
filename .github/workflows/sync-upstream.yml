@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: write
-  actions: write
 
 concurrency:
   group: sync-upstream-main
@@ -26,21 +25,73 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Merge upstream main
+      - name: Sync upstream main (skipping .github/workflows)
         run: |
           set -euo pipefail
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          git remote remove upstream 2>/dev/null || true
           git remote add upstream https://github.com/shuaiplus/nodewarden.git
           git fetch upstream main
 
-          upstream_commits="$(git rev-list --count HEAD..upstream/main)"
-          if [ "$upstream_commits" = "0" ]; then
-            echo "Fork is already up to date with upstream/main."
+          orig_head="$(git rev-parse HEAD)"
+          upstream_sha="$(git rev-parse upstream/main)"
+          saved_sha="$(cat .github/sync-upstream-state 2>/dev/null || true)"
+
+          if git merge-base --is-ancestor "$upstream_sha" "$orig_head" || [ "$saved_sha" = "$upstream_sha" ]; then
+            echo "Fork is already up to date with upstream/main (${upstream_sha:0:7})."
             exit 0
           fi
 
-          git merge --no-edit upstream/main
+          restore_workflows() {
+            git rm -rf --ignore-unmatch .github/workflows >/dev/null 2>&1 || true
+            rm -rf .github/workflows
+            git checkout "$orig_head" -- .github/workflows
+          }
+
+          # 1. Try normal 2-parent merge while keeping fork's .github/workflows/ untouched
+          git merge --no-commit --no-ff -X theirs upstream/main || true
+          restore_workflows
+          git rm -f --ignore-unmatch .github/sync-upstream-state >/dev/null 2>&1 || true
+
+          if git diff --quiet "$orig_head" -- ':!.github/workflows' ':!.github/sync-upstream-state'; then
+            git merge --abort 2>/dev/null || git reset --hard "$orig_head"
+            echo "Only .github/workflows/ changed upstream (${upstream_sha:0:7}); nothing to sync."
+            exit 0
+          fi
+
+          if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+            git read-tree --reset -u upstream/main
+            restore_workflows
+            git rm -f --ignore-unmatch .github/sync-upstream-state >/dev/null 2>&1 || true
+          fi
+
+          git add -A
+          if [ -n "$(git diff --cached --name-only -- .github/workflows)" ]; then
+            echo "ERROR: .github/workflows unexpectedly modified!" >&2
+            exit 1
+          fi
+          git commit -m "Merge upstream/main (${upstream_sha:0:7})"
+
+          if git push origin HEAD:main; then
+            echo "Synced upstream/main (${upstream_sha:0:7}) via merge commit."
+            exit 0
+          fi
+
+          # 2. Fallback: GitHub blocks GITHUB_TOKEN from pushing merge history containing upstream workflow edits.
+          #    Sync the exact upstream tree (excluding .github/workflows/) as a clean single-parent commit.
+          echo "Merge push rejected (upstream touched .github/workflows/); falling back to single-parent tree sync..."
+          git reset --hard "$orig_head"
+          git read-tree --reset -u upstream/main
+          restore_workflows
+          printf '%s\n' "$upstream_sha" > .github/sync-upstream-state
+          git add -A
+          if [ -n "$(git diff --cached --name-only -- .github/workflows)" ]; then
+            echo "ERROR: .github/workflows unexpectedly modified in fallback!" >&2
+            exit 1
+          fi
+          git commit -m "Sync upstream/main (${upstream_sha:0:7}, skip workflows)"
           git push origin HEAD:main
+          echo "Synced upstream/main (${upstream_sha:0:7}) via single-parent sync."
